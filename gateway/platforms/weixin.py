@@ -52,7 +52,7 @@ except ImportError:  # pragma: no cover - dependency gate
     modes = None  # type: ignore[assignment]
     CRYPTO_AVAILABLE = False
 
-from gateway.config import Platform, PlatformConfig
+from gateway.config import HomeChannel, Platform, PlatformConfig
 from gateway.platforms.helpers import MessageDeduplicator
 from gateway.platforms.base import (
     BasePlatformAdapter,
@@ -1827,3 +1827,419 @@ async def send_weixin_direct(
             "message_id": last_result.message_id if last_result else None,
             "context_token_used": bool(context_token),
         }
+
+
+class MultiWeixinAdapter(BasePlatformAdapter):
+    """Aggregate multiple Weixin personal-account adapters behind one platform."""
+
+    MAX_MESSAGE_LENGTH = 4000
+    SUPPORTS_MESSAGE_EDITING = False
+
+    def __init__(self, config: PlatformConfig):
+        super().__init__(config, Platform.WEIXIN)
+        self._sub_adapters: List[WeixinAdapter] = []
+        self._chat_router: Dict[str, WeixinAdapter] = {}
+        self._default_adapter: Optional[WeixinAdapter] = None
+        self._hermes_home = str(get_hermes_home())
+
+        accounts = (config.extra or {}).get("accounts", [])
+        for idx, account in enumerate(accounts):
+            if not isinstance(account, dict):
+                logger.warning(
+                    "MultiWeixinAdapter: skipping non-dict account entry at index %d",
+                    idx,
+                )
+                continue
+            sub = self._build_sub_adapter(account)
+            if sub:
+                self._sub_adapters.append(sub)
+
+        if self._sub_adapters:
+            self._default_adapter = self._sub_adapters[0]
+            for sub in self._sub_adapters:
+                sub._auto_tts_disabled_chats = self._auto_tts_disabled_chats
+                sub._typing_paused = self._typing_paused
+
+    def set_message_handler(self, handler: Any) -> None:
+        super().set_message_handler(handler)
+        for sub in self._sub_adapters:
+            sub.set_message_handler(self._wrap_handler(sub))
+
+    def set_message_aggregator(self, aggregator: Optional[Any]) -> None:
+        super().set_message_aggregator(aggregator)
+        for sub in self._sub_adapters:
+            sub.set_message_aggregator(aggregator)
+
+    def set_ack_config(
+        self,
+        enabled: bool,
+        template: str = "",
+        platforms: Optional[Any] = None,
+        cooldown: float = 30.0,
+    ) -> None:
+        super().set_ack_config(
+            enabled=enabled,
+            template=template,
+            platforms=platforms,
+            cooldown=cooldown,
+        )
+        for sub in self._sub_adapters:
+            sub.set_ack_config(
+                enabled=self._ack_enabled,
+                template=self._ack_template,
+                platforms=self._ack_platforms,
+                cooldown=self._ack_cooldown_seconds,
+            )
+
+    def _wrap_handler(self, sub: WeixinAdapter):
+        async def _handler(event: MessageEvent) -> Any:
+            self._chat_router[event.source.chat_id] = sub
+            if self._message_handler:
+                return await self._message_handler(event)
+            return None
+
+        return _handler
+
+    def set_fatal_error_handler(self, handler: Any) -> None:
+        super().set_fatal_error_handler(handler)
+        for sub in self._sub_adapters:
+            def _make_wrapper(current=sub):
+                async def _wrapper(_adapter: BasePlatformAdapter) -> None:
+                    await self._on_sub_fatal_error(current)
+
+                return _wrapper
+
+            sub.set_fatal_error_handler(_make_wrapper())
+
+    async def _on_sub_fatal_error(self, sub: WeixinAdapter) -> None:
+        logger.error(
+            "MultiWeixinAdapter: sub-adapter fatal error for %s: %s",
+            getattr(sub, "_account_id", "?"),
+            sub.fatal_error_message,
+        )
+        try:
+            await sub.disconnect()
+        except Exception:
+            pass
+
+        dead_chats = [chat_id for chat_id, adapter in self._chat_router.items() if adapter is sub]
+        for chat_id in dead_chats:
+            self._chat_router.pop(chat_id, None)
+
+        if self._sub_adapters and all(item.has_fatal_error for item in self._sub_adapters):
+            self._set_fatal_error(
+                "weixin_all_accounts_failed",
+                "All Weixin accounts failed",
+                retryable=False,
+            )
+            await self._notify_fatal_error()
+
+    def set_session_store(self, session_store: Any) -> None:
+        super().set_session_store(session_store)
+        for sub in self._sub_adapters:
+            sub.set_session_store(session_store)
+
+    def set_busy_session_handler(self, handler: Any) -> None:
+        super().set_busy_session_handler(handler)
+        for sub in self._sub_adapters:
+            sub.set_busy_session_handler(handler)
+
+    def _build_sub_adapter(self, account: Dict[str, Any]) -> Optional[WeixinAdapter]:
+        """Create a WeixinAdapter from an account dict without side effects."""
+        account_id = str(account.get("account_id") or "").strip()
+        token = str(account.get("token") or self.config.token or "").strip()
+        if not token and account_id:
+            persisted = load_weixin_account(self._hermes_home, account_id)
+            if persisted:
+                token = str(persisted.get("token") or "").strip()
+        if not account_id or not token:
+            logger.warning(
+                "MultiWeixinAdapter: skipping account due to missing account_id or token"
+            )
+            return None
+
+        account_extra: Dict[str, Any] = {
+            **dict(self.config.extra or {}),
+            "account_id": account_id,
+            "base_url": str(
+                account.get("base_url")
+                or (self.config.extra or {}).get("base_url")
+                or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)
+            ).rstrip("/"),
+            "cdn_base_url": str(
+                account.get("cdn_base_url")
+                or (self.config.extra or {}).get("cdn_base_url")
+                or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)
+            ).rstrip("/"),
+            "dm_policy": str(
+                account.get("dm_policy")
+                or (self.config.extra or {}).get("dm_policy")
+                or os.getenv("WEIXIN_DM_POLICY", "open")
+            ).strip().lower(),
+            "group_policy": str(
+                account.get("group_policy")
+                or (self.config.extra or {}).get("group_policy")
+                or os.getenv("WEIXIN_GROUP_POLICY", "disabled")
+            ).strip().lower(),
+        }
+
+        for key in ("allow_from", "group_allow_from", "split_multiline_messages"):
+            value = account.get(key)
+            if value is None:
+                value = (self.config.extra or {}).get(key)
+            if value is not None:
+                account_extra[key] = value
+
+        account_config = PlatformConfig(
+            enabled=True,
+            token=token,
+            extra=account_extra,
+            home_channel=self.config.home_channel,
+        )
+
+        home = account.get("home_channel")
+        if home:
+            account_config.home_channel = HomeChannel(
+                platform=Platform.WEIXIN,
+                chat_id=str(home),
+                name=str(account.get("home_channel_name") or "Home"),
+            )
+
+        return WeixinAdapter(account_config)
+
+    def _wire_sub_adapter(self, sub: WeixinAdapter) -> None:
+        """Hook up callbacks and shared state for a newly-added sub-adapter."""
+        sub._auto_tts_disabled_chats = self._auto_tts_disabled_chats
+        sub._typing_paused = self._typing_paused
+        sub.set_message_aggregator(self._message_aggregator)
+        sub.set_ack_config(
+            enabled=self._ack_enabled,
+            template=self._ack_template,
+            platforms=self._ack_platforms,
+            cooldown=self._ack_cooldown_seconds,
+        )
+        if self._message_handler:
+            sub.set_message_handler(self._wrap_handler(sub))
+        if self._fatal_error_handler:
+            def _make_wrapper(current=sub):
+                async def _wrapper(_adapter: BasePlatformAdapter) -> None:
+                    await self._on_sub_fatal_error(current)
+
+                return _wrapper
+
+            sub.set_fatal_error_handler(_make_wrapper())
+        if getattr(self, "_session_store", None):
+            sub.set_session_store(self._session_store)
+        if self._busy_session_handler:
+            sub.set_busy_session_handler(self._busy_session_handler)
+
+    async def add_account(self, account: Dict[str, Any]) -> bool:
+        """Dynamically add and connect a new Weixin account at runtime."""
+        account_id = str(account.get("account_id") or "").strip()
+        if not account_id:
+            logger.warning("MultiWeixinAdapter: add_account called without account_id")
+            return False
+
+        for sub in self._sub_adapters:
+            if getattr(sub, "_account_id", None) == account_id and sub.is_connected:
+                logger.info(
+                    "MultiWeixinAdapter: account %s is already connected",
+                    _safe_id(account_id),
+                )
+                return True
+
+        sub = self._build_sub_adapter(account)
+        if not sub:
+            return False
+
+        self._wire_sub_adapter(sub)
+        try:
+            if await sub.connect():
+                self._sub_adapters.append(sub)
+                if self._default_adapter is None:
+                    self._default_adapter = sub
+                logger.info(
+                    "MultiWeixinAdapter: dynamically added account %s",
+                    _safe_id(account_id),
+                )
+                return True
+            logger.warning(
+                "MultiWeixinAdapter: new account %s failed to connect",
+                _safe_id(account_id),
+            )
+            return False
+        except Exception as exc:
+            logger.error(
+                "MultiWeixinAdapter: add_account connect error for %s: %s",
+                _safe_id(account_id),
+                exc,
+            )
+            return False
+
+    def get_connected_account_ids(self) -> List[str]:
+        """Return the account IDs of currently connected sub-adapters."""
+        return [
+            str(getattr(sub, "_account_id", ""))
+            for sub in self._sub_adapters
+            if sub.is_connected and getattr(sub, "_account_id", None)
+        ]
+
+    async def connect(self) -> bool:
+        if not self._sub_adapters:
+            self._set_fatal_error(
+                "weixin_no_accounts",
+                "No Weixin accounts configured for multi-adapter",
+                retryable=False,
+            )
+            return False
+
+        connected = 0
+        for sub in self._sub_adapters:
+            try:
+                if await sub.connect():
+                    connected += 1
+            except Exception as exc:
+                logger.error("MultiWeixinAdapter: sub-adapter connect failed: %s", exc)
+
+        if connected == 0:
+            self._set_fatal_error(
+                "weixin_all_connect_failed",
+                "All Weixin accounts failed to connect",
+                retryable=True,
+            )
+            return False
+
+        self._mark_connected()
+        logger.info(
+            "MultiWeixinAdapter: %d/%d account(s) connected",
+            connected,
+            len(self._sub_adapters),
+        )
+        return True
+
+    async def disconnect(self) -> None:
+        for sub in self._sub_adapters:
+            try:
+                await sub.disconnect()
+            except Exception as exc:
+                logger.warning(
+                    "MultiWeixinAdapter: sub-adapter disconnect error: %s",
+                    exc,
+                )
+        self._mark_disconnected()
+
+    def _resolve_adapter(self, chat_id: str) -> Optional[WeixinAdapter]:
+        adapter = self._chat_router.get(chat_id)
+        if adapter and not adapter.has_fatal_error and adapter.is_connected:
+            return adapter
+        for sub in self._sub_adapters:
+            if sub.config.home_channel and sub.config.home_channel.chat_id == chat_id:
+                if not sub.has_fatal_error and sub.is_connected:
+                    return sub
+        for sub in self._sub_adapters:
+            if not sub.has_fatal_error and sub.is_connected:
+                return sub
+        return None
+
+    async def send(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        sub = self._resolve_adapter(chat_id)
+        if not sub:
+            return SendResult(success=False, error="No available Weixin account")
+        return await sub.send(chat_id, content, reply_to, metadata)
+
+    async def send_typing(
+        self,
+        chat_id: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        sub = self._resolve_adapter(chat_id)
+        if sub:
+            await sub.send_typing(chat_id, metadata)
+
+    async def stop_typing(self, chat_id: str) -> None:
+        sub = self._resolve_adapter(chat_id)
+        if sub:
+            await sub.stop_typing(chat_id)
+
+    async def send_image(
+        self,
+        chat_id: str,
+        image_url: str,
+        caption: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        sub = self._resolve_adapter(chat_id)
+        if not sub:
+            return SendResult(success=False, error="No available Weixin account")
+        return await sub.send_image(chat_id, image_url, caption, reply_to, metadata)
+
+    async def send_image_file(
+        self,
+        chat_id: str,
+        path: str,
+        caption: str = "",
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        sub = self._resolve_adapter(chat_id)
+        if not sub:
+            return SendResult(success=False, error="No available Weixin account")
+        return await sub.send_image_file(chat_id, path, caption, reply_to, metadata)
+
+    async def send_document(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: str = "",
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        sub = self._resolve_adapter(chat_id)
+        if not sub:
+            return SendResult(success=False, error="No available Weixin account")
+        return await sub.send_document(chat_id, file_path, caption, metadata)
+
+    async def send_video(
+        self,
+        chat_id: str,
+        video_path: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        sub = self._resolve_adapter(chat_id)
+        if not sub:
+            return SendResult(success=False, error="No available Weixin account")
+        return await sub.send_video(chat_id, video_path, caption, reply_to, metadata)
+
+    async def send_voice(
+        self,
+        chat_id: str,
+        audio_path: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        sub = self._resolve_adapter(chat_id)
+        if not sub:
+            return SendResult(success=False, error="No available Weixin account")
+        return await sub.send_voice(chat_id, audio_path, caption, reply_to, metadata)
+
+    async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
+        sub = self._resolve_adapter(chat_id)
+        if sub:
+            return await sub.get_chat_info(chat_id)
+        chat_type = "group" if chat_id.endswith("@chatroom") else "dm"
+        return {"name": chat_id, "type": chat_type, "chat_id": chat_id}
+
+    def format_message(self, content: Optional[str]) -> str:
+        if self._default_adapter:
+            return self._default_adapter.format_message(content)
+        return _normalize_markdown_blocks(content or "")

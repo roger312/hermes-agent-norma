@@ -413,6 +413,25 @@ session_reset:
   idle_minutes: 1440   # Inactivity timeout in minutes (default: 1440 = 24 hours)
   at_hour: 4           # Daily reset hour, 0-23 local time (default: 4 AM)
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Message Aggregation
+# ─────────────────────────────────────────────────────────────────────────────
+# Buffer rapid successive user messages into one structured turn before the
+# agent starts processing. Useful for platforms where users commonly send
+# multi-part thoughts, voice transcription fragments, or photo+caption bursts.
+#
+# Instant ack sends a quick "got it" message as soon as the first message in a
+# burst arrives, then the real agent response follows after aggregation.
+#
+# message_aggregation:
+#   enabled: false
+#   window_seconds: 2.0
+#   ack_enabled: true
+#   ack_template: "收到您的消息，正在为您处理，请稍候..."
+#   ack_cooldown_seconds: 15
+#   # Optional allowlist. Empty / omitted means all messaging platforms.
+#   # ack_platforms: ["weixin"]
+
 # When true, group/channel chats use one session per participant when the platform
 # provides a user ID. This is the secure default and prevents users in the same
 # room from sharing context, interrupts, and token costs. Set false only if you

@@ -225,6 +225,9 @@ class GatewayConfig:
     
     Manages all platform connections, session policies, and delivery settings.
     """
+    # Preserve the merged raw config for runtime-only lookups.
+    raw: Dict[str, Any] = field(default_factory=dict)
+
     # Platform configurations
     platforms: Dict[Platform, PlatformConfig] = field(default_factory=dict)
     
@@ -258,6 +261,11 @@ class GatewayConfig:
     # Streaming configuration
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
 
+    # Message aggregation / pre-processing acknowledgements
+    message_aggregation_window: float = 2.0
+    instant_ack_enabled: bool = False
+    instant_ack_message: str = "收到您的消息，正在为您处理，请稍候..."
+
     def get_connected_platforms(self) -> List[Platform]:
         """Return list of platforms that are enabled and configured."""
         connected = []
@@ -266,7 +274,18 @@ class GatewayConfig:
                 continue
             # Weixin requires both a token and an account_id
             if platform == Platform.WEIXIN:
-                if config.extra.get("account_id") and (config.token or config.extra.get("token")):
+                extra = config.extra or {}
+                accounts = extra.get("accounts")
+                if isinstance(accounts, list) and accounts:
+                    if any(
+                        isinstance(account, dict)
+                        and account.get("account_id")
+                        and (account.get("token") or config.token)
+                        for account in accounts
+                    ):
+                        connected.append(platform)
+                        continue
+                if extra.get("account_id") and (config.token or extra.get("token")):
                     connected.append(platform)
                 continue
             # Platforms that use token/api_key auth
@@ -338,6 +357,7 @@ class GatewayConfig:
     
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "raw": self.raw,
             "platforms": {
                 p.value: c.to_dict() for p, c in self.platforms.items()
             },
@@ -357,6 +377,9 @@ class GatewayConfig:
             "thread_sessions_per_user": self.thread_sessions_per_user,
             "unauthorized_dm_behavior": self.unauthorized_dm_behavior,
             "streaming": self.streaming.to_dict(),
+            "message_aggregation_window": self.message_aggregation_window,
+            "instant_ack_enabled": self.instant_ack_enabled,
+            "instant_ack_message": self.instant_ack_message,
         }
     
     @classmethod
@@ -403,8 +426,12 @@ class GatewayConfig:
             data.get("unauthorized_dm_behavior"),
             "pair",
         )
+        message_aggregation_cfg = data.get("message_aggregation", {})
+        if not isinstance(message_aggregation_cfg, dict):
+            message_aggregation_cfg = {}
 
         return cls(
+            raw=data,
             platforms=platforms,
             default_reset_policy=default_policy,
             reset_by_type=reset_by_type,
@@ -418,6 +445,23 @@ class GatewayConfig:
             thread_sessions_per_user=_coerce_bool(thread_sessions_per_user, False),
             unauthorized_dm_behavior=unauthorized_dm_behavior,
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
+            message_aggregation_window=float(data.get("message_aggregation_window", 2.0)),
+            instant_ack_enabled=_coerce_bool(
+                data.get(
+                    "instant_ack_enabled",
+                    message_aggregation_cfg.get("ack_enabled", False),
+                ),
+                False,
+            ),
+            instant_ack_message=str(
+                data.get(
+                    "instant_ack_message",
+                    message_aggregation_cfg.get(
+                        "ack_template",
+                        "收到您的消息，正在为您处理，请稍候...",
+                    ),
+                )
+            ),
         )
 
     def get_unauthorized_dm_behavior(self, platform: Optional[Platform] = None) -> str:
@@ -509,6 +553,20 @@ def load_gateway_config() -> GatewayConfig:
                     yaml_cfg.get("unauthorized_dm_behavior"),
                     "pair",
                 )
+
+            msg_agg_cfg = yaml_cfg.get("message_aggregation")
+            if isinstance(msg_agg_cfg, dict):
+                existing_msg_agg = gw_data.setdefault("message_aggregation", {})
+                if not isinstance(existing_msg_agg, dict):
+                    existing_msg_agg = {}
+                    gw_data["message_aggregation"] = existing_msg_agg
+                existing_msg_agg.update(msg_agg_cfg)
+                if "window_seconds" in msg_agg_cfg:
+                    gw_data["message_aggregation_window"] = msg_agg_cfg["window_seconds"]
+                if "ack_enabled" in msg_agg_cfg:
+                    gw_data["instant_ack_enabled"] = msg_agg_cfg["ack_enabled"]
+                if "ack_template" in msg_agg_cfg:
+                    gw_data["instant_ack_message"] = msg_agg_cfg["ack_template"]
 
             # Merge platforms section from config.yaml into gw_data so that
             # nested keys like platforms.webhook.extra.routes are loaded.
@@ -1073,12 +1131,26 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
         })
 
     # Weixin (personal WeChat via iLink Bot API)
+    weixin_accounts_env = os.getenv("WEIXIN_ACCOUNTS", "").strip()
+    weixin_accounts = []
+    if weixin_accounts_env:
+        try:
+            weixin_accounts = json.loads(weixin_accounts_env)
+            if not isinstance(weixin_accounts, list):
+                logger.warning("WEIXIN_ACCOUNTS must be a JSON array, ignoring")
+                weixin_accounts = []
+        except Exception as e:
+            logger.warning("Failed to parse WEIXIN_ACCOUNTS: %s", e)
+            weixin_accounts = []
+
     weixin_token = os.getenv("WEIXIN_TOKEN")
     weixin_account_id = os.getenv("WEIXIN_ACCOUNT_ID")
-    if weixin_token or weixin_account_id:
+    if weixin_accounts or weixin_token or weixin_account_id:
         if Platform.WEIXIN not in config.platforms:
             config.platforms[Platform.WEIXIN] = PlatformConfig()
         config.platforms[Platform.WEIXIN].enabled = True
+        if weixin_accounts:
+            config.platforms[Platform.WEIXIN].extra["accounts"] = weixin_accounts
         if weixin_token:
             config.platforms[Platform.WEIXIN].token = weixin_token
         extra = config.platforms[Platform.WEIXIN].extra

@@ -14,6 +14,7 @@ import re
 import socket as _socket
 import subprocess
 import sys
+import time
 import uuid
 from abc import ABC, abstractmethod
 from urllib.parse import urlsplit
@@ -877,6 +878,12 @@ class BasePlatformAdapter(ABC):
         self._post_delivery_callbacks: Dict[str, Callable] = {}
         self._expected_cancelled_tasks: set[asyncio.Task] = set()
         self._busy_session_handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]] = None
+        self._message_aggregator: Optional[Any] = None
+        self._ack_enabled: bool = False
+        self._ack_template: str = "收到您的消息，正在为您处理，请稍候..."
+        self._ack_platforms: set[str] = set()
+        self._ack_cooldown_seconds: float = 15.0
+        self._last_ack_time: Dict[str, float] = {}
         # Chats where auto-TTS on voice input is disabled (set by /voice off)
         self._auto_tts_disabled_chats: set = set()
         # Chats where typing indicator is paused (e.g. during approval waits).
@@ -994,6 +1001,95 @@ class BasePlatformAdapter(ABC):
         an optional response string.
         """
         self._message_handler = handler
+
+    def set_message_aggregator(self, aggregator: Optional[Any]) -> None:
+        """Set the message aggregator for combining rapid successive messages."""
+        self._message_aggregator = aggregator
+
+    def set_ack_config(
+        self,
+        enabled: bool,
+        template: str = "",
+        platforms: Optional[Any] = None,
+        cooldown: float = 30.0,
+    ) -> None:
+        """Configure instant acknowledgement behavior."""
+        self._ack_enabled = bool(enabled)
+        if template:
+            self._ack_template = template
+        if platforms is not None:
+            normalized: set[str] = set()
+            for item in platforms:
+                normalized.add(item.value if hasattr(item, "value") else str(item))
+            self._ack_platforms = normalized
+        try:
+            self._ack_cooldown_seconds = max(float(cooldown), 0.0)
+        except (TypeError, ValueError):
+            self._ack_cooldown_seconds = 30.0
+
+    async def try_send_ack(
+        self,
+        *,
+        session_key: str,
+        chat_id: str,
+        template: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Send an acknowledgement immediately when enabled and outside cooldown."""
+        if not self._ack_enabled or not chat_id:
+            return False
+
+        platform_value = self.platform.value if hasattr(self.platform, "value") else str(self.platform)
+        if self._ack_platforms and platform_value not in self._ack_platforms:
+            return False
+
+        now = time.monotonic()
+        last_ack = self._last_ack_time.get(session_key, 0.0)
+        if now - last_ack < self._ack_cooldown_seconds:
+            return False
+
+        self._last_ack_time[session_key] = now
+        try:
+            result = await self.send(
+                chat_id=chat_id,
+                content=template or self._ack_template,
+                reply_to=reply_to,
+                metadata=metadata,
+            )
+            if isinstance(result, SendResult) and not result.success:
+                logger.debug("[%s] Ack send returned unsuccessful result: %s", self.name, result.error)
+        except Exception as ack_err:
+            logger.warning("[%s] Ack send failed: %s", self.name, ack_err)
+        return True
+
+    async def submit_to_aggregator(
+        self,
+        *,
+        event: MessageEvent,
+        session_key: str,
+        callback: MessageHandler,
+    ) -> None:
+        """Submit an event to the aggregator, or fall through directly when disabled."""
+        cmd = event.get_command() if hasattr(event, "get_command") else None
+        source = getattr(event, "source", None)
+        chat_id = getattr(source, "chat_id", None) or session_key
+        thread_id = getattr(source, "thread_id", None)
+        metadata = {"thread_id": thread_id} if thread_id else None
+        if not cmd:
+            await self.try_send_ack(
+                session_key=session_key,
+                chat_id=chat_id,
+                template=self._ack_template,
+                reply_to=getattr(event, "message_id", None),
+                metadata=metadata,
+            )
+
+        if self._message_aggregator is None:
+            await callback(event)
+            return
+
+        await self._message_aggregator.submit(event, session_key, callback)
 
     def set_busy_session_handler(self, handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]]) -> None:
         """Set an optional handler for messages arriving during active sessions."""
@@ -1559,6 +1655,26 @@ class BasePlatformAdapter(ABC):
         """
         if not self._message_handler:
             return
+
+        cmd = event.get_command()
+        if (
+            not getattr(event, "_skip_aggregation", False)
+            and not cmd
+            and self._message_aggregator is not None
+            and event.message_type == MessageType.TEXT
+        ):
+            session_key = build_session_key(
+                event.source,
+                group_sessions_per_user=self.config.extra.get("group_sessions_per_user", True),
+                thread_sessions_per_user=self.config.extra.get("thread_sessions_per_user", False),
+            )
+            logger.debug("[%s] Submitting message to aggregator for session %s", self.name, session_key)
+            await self.submit_to_aggregator(
+                event=event,
+                session_key=session_key,
+                callback=self._handle_aggregated_message,
+            )
+            return
         
         session_key = build_session_key(
             event.source,
@@ -1625,6 +1741,15 @@ class BasePlatformAdapter(ABC):
         # starts would also pass the _active_sessions check and spawn a
         # duplicate task.  (grammY sequentialize / aiogram EventIsolation
         # pattern — set the guard synchronously, not inside the task.)
+        if not cmd:
+            _thread_meta = {"thread_id": event.source.thread_id} if event.source.thread_id else None
+            await self.try_send_ack(
+                session_key=session_key,
+                chat_id=event.source.chat_id,
+                template=self._ack_template,
+                reply_to=event.message_id,
+                metadata=_thread_meta,
+            )
         self._active_sessions[session_key] = asyncio.Event()
 
         # Spawn background task to process this message
@@ -1638,6 +1763,11 @@ class BasePlatformAdapter(ABC):
         if hasattr(task, "add_done_callback"):
             task.add_done_callback(self._background_tasks.discard)
             task.add_done_callback(self._expected_cancelled_tasks.discard)
+
+    async def _handle_aggregated_message(self, merged_event: MessageEvent) -> None:
+        """Process a merged event without re-entering the aggregation layer."""
+        setattr(merged_event, "_skip_aggregation", True)
+        await self.handle_message(merged_event)
     
     @staticmethod
     def _get_human_delay() -> float:
@@ -1969,8 +2099,14 @@ class BasePlatformAdapter(ABC):
             await asyncio.gather(*tasks, return_exceptions=True)
         self._background_tasks.clear()
         self._expected_cancelled_tasks.clear()
+        if self._message_aggregator is not None:
+            try:
+                self._message_aggregator.cancel_all()
+            except Exception:
+                pass
         self._pending_messages.clear()
         self._active_sessions.clear()
+        self._last_ack_time.clear()
 
     def has_pending_interrupt(self, session_key: str) -> bool:
         """Check if there's a pending interrupt for a session."""

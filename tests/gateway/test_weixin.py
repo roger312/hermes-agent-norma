@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from gateway.config import PlatformConfig
 from gateway.config import GatewayConfig, HomeChannel, Platform, _apply_env_overrides
 from gateway.platforms import weixin
-from gateway.platforms.weixin import ContextTokenStore, WeixinAdapter
+from gateway.platforms.weixin import ContextTokenStore, MultiWeixinAdapter, WeixinAdapter
 from tools.send_message_tool import _parse_target_ref, _send_to_platform
 
 
@@ -520,3 +520,60 @@ class TestWeixinMediaBuilder:
         adapter = _make_adapter()
         media_type, builder = adapter._outbound_media_builder("recording.silk")
         assert media_type == weixin.MEDIA_VOICE
+
+
+class TestMultiWeixinConfig:
+    def test_apply_env_overrides_parses_weixin_accounts(self):
+        config = GatewayConfig()
+        accounts = [
+            {"account_id": "acct-1", "token": "token-1"},
+            {"account_id": "acct-2", "token": "token-2"},
+        ]
+
+        with patch.dict(
+            os.environ,
+            {"WEIXIN_ACCOUNTS": json.dumps(accounts)},
+            clear=True,
+        ):
+            _apply_env_overrides(config)
+
+        platform_config = config.platforms[Platform.WEIXIN]
+        assert platform_config.enabled is True
+        assert platform_config.extra["accounts"] == accounts
+
+    def test_get_connected_platforms_accepts_weixin_accounts(self):
+        config = GatewayConfig(
+            platforms={
+                Platform.WEIXIN: PlatformConfig(
+                    enabled=True,
+                    extra={
+                        "accounts": [
+                            {"account_id": "acct-1", "token": "token-1"},
+                        ]
+                    },
+                )
+            }
+        )
+
+        assert config.get_connected_platforms() == [Platform.WEIXIN]
+
+    def test_multi_weixin_adapter_propagates_ack_and_aggregator_settings(self):
+        config = PlatformConfig(
+            enabled=True,
+            extra={
+                "accounts": [
+                    {"account_id": "acct-1", "token": "token-1"},
+                    {"account_id": "acct-2", "token": "token-2"},
+                ]
+            },
+        )
+        adapter = MultiWeixinAdapter(config)
+        sentinel = object()
+
+        adapter.set_message_aggregator(sentinel)
+        adapter.set_ack_config(enabled=True, template="Ack", cooldown=5.0)
+
+        assert len(adapter._sub_adapters) == 2
+        assert all(sub._message_aggregator is sentinel for sub in adapter._sub_adapters)
+        assert all(sub._ack_enabled is True for sub in adapter._sub_adapters)
+        assert all(sub._ack_template == "Ack" for sub in adapter._sub_adapters)

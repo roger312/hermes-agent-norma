@@ -616,6 +616,7 @@ class GatewayRunner:
         self._running_agents_ts: Dict[str, float] = {}  # start timestamp per session
         self._pending_messages: Dict[str, str] = {}  # Queued messages during interrupt
         self._busy_ack_ts: Dict[str, float] = {}  # last busy-ack timestamp per session (debounce)
+        self._message_aggregator = None
 
         # Cache AIAgent instances per session to preserve prompt caching.
         # Without this, a new AIAgent is created per message, rebuilding the
@@ -1066,6 +1067,103 @@ class GatewayRunner:
         self._exit_cleanly = True
         self._exit_reason = reason
         self._shutdown_event.set()
+
+    def _wire_adapter_runtime_features(
+        self,
+        platform: Platform,
+        adapter: BasePlatformAdapter,
+    ) -> None:
+        """Apply shared runtime wiring to a newly created adapter."""
+        adapter.set_message_handler(self._handle_message)
+        adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
+        adapter.set_session_store(self.session_store)
+        adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+
+        agg_cfg = self.config.raw.get("message_aggregation", {})
+        if not isinstance(agg_cfg, dict):
+            agg_cfg = {}
+
+        if agg_cfg.get("enabled"):
+            if self._message_aggregator is None:
+                from gateway.message_aggregator import MessageAggregator
+
+                self._message_aggregator = MessageAggregator(
+                    window_seconds=float(agg_cfg.get("window_seconds", 2.0)),
+                )
+            adapter.set_message_aggregator(self._message_aggregator)
+        else:
+            adapter.set_message_aggregator(None)
+
+        ack_template = str(
+            agg_cfg.get("ack_template", "收到您的消息，正在为您处理，请稍候...")
+        )
+        ack_cooldown = float(agg_cfg.get("ack_cooldown_seconds", 15.0))
+        raw_ack_platforms = agg_cfg.get("ack_platforms", [])
+        if isinstance(raw_ack_platforms, str):
+            raw_ack_platforms = [
+                item.strip() for item in raw_ack_platforms.split(",") if item.strip()
+            ]
+        elif not isinstance(raw_ack_platforms, (list, tuple, set)):
+            raw_ack_platforms = []
+        ack_platforms = {
+            str(item).strip()
+            for item in raw_ack_platforms
+            if str(item).strip()
+        }
+        ack_enabled = bool(agg_cfg.get("ack_enabled")) and (
+            not ack_platforms or platform.value in ack_platforms
+        )
+        adapter.set_ack_config(
+            enabled=ack_enabled,
+            template=ack_template,
+            platforms=ack_platforms,
+            cooldown=ack_cooldown,
+        )
+
+    async def reload_weixin_accounts(self) -> str:
+        """Hot-reload Weixin accounts from config and connect any new ones."""
+        from gateway.platforms.weixin import MultiWeixinAdapter, WeixinAdapter
+
+        adapter = self.adapters.get(Platform.WEIXIN)
+        if not adapter:
+            return "Weixin platform is not enabled"
+
+        if isinstance(adapter, WeixinAdapter) and not isinstance(adapter, MultiWeixinAdapter):
+            return "Single-account Weixin adapter — restart gateway to apply changes"
+
+        if not isinstance(adapter, MultiWeixinAdapter):
+            return "Unexpected Weixin adapter type"
+
+        fresh_config = load_gateway_config()
+        weixin_cfg = fresh_config.platforms.get(Platform.WEIXIN)
+        if not weixin_cfg:
+            return "Weixin config not found"
+
+        accounts = (weixin_cfg.extra or {}).get("accounts", [])
+        if not accounts:
+            return "No Weixin accounts in config"
+
+        connected_ids = set(adapter.get_connected_account_ids())
+        added = 0
+        failed = 0
+
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            account_id = str(account.get("account_id") or "").strip()
+            if not account_id or account_id in connected_ids:
+                continue
+            if await adapter.add_account(account):
+                added += 1
+                connected_ids.add(account_id)
+            else:
+                failed += 1
+
+        if added == 0 and failed == 0:
+            return "No new Weixin accounts to add"
+        if failed:
+            return f"Added {added} new Weixin account(s), {failed} failed"
+        return f"Added {added} new Weixin account(s) without restart"
 
     def _running_agent_count(self) -> int:
         return len(self._running_agents)
@@ -1870,11 +1968,7 @@ class GatewayRunner:
                 logger.warning("No adapter available for %s", platform.value)
                 continue
             
-            # Set up message + fatal error handlers
-            adapter.set_message_handler(self._handle_message)
-            adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
-            adapter.set_session_store(self.session_store)
-            adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+            self._wire_adapter_runtime_features(platform, adapter)
             
             # Try to connect
             logger.info("Connecting to %s...", platform.value)
@@ -2206,10 +2300,7 @@ class GatewayRunner:
                         del self._failed_platforms[platform]
                         continue
 
-                    adapter.set_message_handler(self._handle_message)
-                    adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
-                    adapter.set_session_store(self.session_store)
-                    adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+                    self._wire_adapter_runtime_features(platform, adapter)
 
                     success = await adapter.connect()
                     if success:
@@ -2525,10 +2616,23 @@ class GatewayRunner:
             return WeComAdapter(config)
 
         elif platform == Platform.WEIXIN:
-            from gateway.platforms.weixin import WeixinAdapter, check_weixin_requirements
+            from gateway.platforms.weixin import (
+                MultiWeixinAdapter,
+                WeixinAdapter,
+                check_weixin_requirements,
+            )
             if not check_weixin_requirements():
                 logger.warning("Weixin: aiohttp/cryptography not installed")
                 return None
+            accounts = (config.extra or {}).get("accounts", [])
+            has_valid_account = isinstance(accounts, list) and any(
+                isinstance(account, dict)
+                and account.get("account_id")
+                and (account.get("token") or config.token)
+                for account in accounts
+            )
+            if has_valid_account:
+                return MultiWeixinAdapter(config)
             return WeixinAdapter(config)
 
         elif platform == Platform.MATTERMOST:
@@ -9775,6 +9879,18 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
 
     def restart_signal_handler():
         runner.request_restart(detached=False, via_service=True)
+
+    def reload_weixin_signal_handler():
+        logger.info("Received SIGUSR2 — reloading Weixin accounts")
+
+        async def _reload() -> None:
+            try:
+                message = await runner.reload_weixin_accounts()
+                logger.info("Weixin reload result: %s", message)
+            except Exception as exc:
+                logger.error("Weixin reload failed: %s", exc)
+
+        asyncio.create_task(_reload())
     
     loop = asyncio.get_running_loop()
     if threading.current_thread() is threading.main_thread():
@@ -9786,6 +9902,11 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         if hasattr(signal, "SIGUSR1"):
             try:
                 loop.add_signal_handler(signal.SIGUSR1, restart_signal_handler)
+            except NotImplementedError:
+                pass
+        if hasattr(signal, "SIGUSR2"):
+            try:
+                loop.add_signal_handler(signal.SIGUSR2, reload_weixin_signal_handler)
             except NotImplementedError:
                 pass
     else:
