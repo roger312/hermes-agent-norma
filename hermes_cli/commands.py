@@ -95,6 +95,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
                gateway_only=True, aliases=("set-home",)),
     CommandDef("resume", "Resume a previously-named session", "Session",
                args_hint="[name]"),
+    CommandDef("feedback", "Save feedback for the current gateway session", "Session",
+               gateway_only=True, args_hint="[rating] [comment]"),
 
     # Configuration
     CommandDef("config", "Show current configuration", "Configuration",

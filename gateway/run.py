@@ -671,6 +671,10 @@ class GatewayRunner:
         from gateway.hooks import HookRegistry
         self.hooks = HookRegistry()
 
+        # Channel-agnostic feedback capture for gateway sessions.
+        from gateway.feedback import FeedbackManager
+        self.feedback_manager = FeedbackManager()
+
         # Per-chat voice reply mode: "off" | "voice_only" | "all"
         self._voice_mode: Dict[str, str] = self._load_voice_modes()
 
@@ -2954,6 +2958,9 @@ class GatewayRunner:
             _evt_cmd = event.get_command()
             _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
 
+            if _cmd_def_inner and _cmd_def_inner.name == "feedback":
+                return await self._handle_feedback_command(event)
+
             if _cmd_def_inner and _cmd_def_inner.name == "restart":
                 return await self._handle_restart_command(event)
 
@@ -3136,6 +3143,9 @@ class GatewayRunner:
 
         if canonical == "status":
             return await self._handle_status_command(event)
+
+        if canonical == "feedback":
+            return await self._handle_feedback_command(event)
 
         if canonical == "restart":
             return await self._handle_restart_command(event)
@@ -3370,6 +3380,18 @@ class GatewayRunner:
         # Pending exec approvals are handled by /approve and /deny commands above.
         # No bare text matching — "yes" in normal conversation must not trigger
         # execution of a dangerous command.
+
+        feedback_manager = getattr(self, "feedback_manager", None)
+        if feedback_manager and not command:
+            session_entry = self.session_store.get_or_create_session(source)
+            feedback_result = feedback_manager.record_pending_reply(
+                event=event,
+                source=source,
+                session_entry=session_entry,
+                session_key=session_entry.session_key,
+            )
+            if feedback_result is not None:
+                return feedback_result.message
 
         # ── Claim this session before any await ───────────────────────
         # Between here and _run_agent registering the real AIAgent, there
@@ -4120,6 +4142,19 @@ class GatewayRunner:
                         display_reasoning = last_reasoning.strip()
                     response = f"💭 **Reasoning:**\n```\n{display_reasoning}\n```\n\n{response}"
 
+            feedback_manager = getattr(self, "feedback_manager", None)
+            if feedback_manager and response and not agent_result.get("failed"):
+                feedback_prompt = feedback_manager.build_post_turn_prompt(
+                    source=source,
+                    session_entry=session_entry,
+                    session_key=session_key,
+                    user_excerpt=message_text,
+                    assistant_excerpt=response,
+                    message_id=event.message_id,
+                )
+                if feedback_prompt:
+                    response = f"{response}{feedback_prompt}"
+
             # Emit agent:end hook
             await self.hooks.emit("agent:end", {
                 **hook_ctx,
@@ -4733,6 +4768,23 @@ class GatewayRunner:
         if page != requested_page:
             lines.append(f"_(Requested page {requested_page} was out of range, showing page {page}.)_")
         return "\n".join(lines)
+
+    async def _handle_feedback_command(self, event: MessageEvent) -> str:
+        """Handle /feedback [rating] [comment] without entering the agent loop."""
+        source = event.source
+        session_entry = self.session_store.get_or_create_session(source)
+        feedback_manager = getattr(self, "feedback_manager", None)
+        if feedback_manager is None:
+            from gateway.feedback import FeedbackManager
+            feedback_manager = FeedbackManager()
+            self.feedback_manager = feedback_manager
+        result = feedback_manager.record_command_feedback(
+            event=event,
+            source=source,
+            session_entry=session_entry,
+            session_key=session_entry.session_key,
+        )
+        return result.message
     
     async def _handle_model_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /model command — switch model for this session.

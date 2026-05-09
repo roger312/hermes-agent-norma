@@ -1,3 +1,20 @@
+.git
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.DS_Store
+*.egg-info
+dist
+build
+node_modules
+website/node_modules
+web/node_modules
+skills/**/.venv
+skills/**/node_modules
 # Git
 .git
 .gitignore
@@ -14,3 +31,5 @@ node_modules
 .env
 
 *.md
+!README.md
+!docker/SOUL.md
